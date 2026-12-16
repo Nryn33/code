@@ -1,177 +1,252 @@
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdbool.h>
 #include <time.h>
-#include <conio.h>
-#include <windows.h>
 
-#define WIDTH 80
-#define HEIGHT 24
-#define BIRD_X 18
-#define PIPE_COUNT 3
-#define PIPE_WIDTH 5
-#define PIPE_GAP 8
+#ifdef _WIN32
+    #include <conio.h>
+    #include <windows.h>
+    static void sleep_ms(int ms) { Sleep(ms); }
+#else
+    #include <unistd.h>
+    #include <termios.h>
+    #include <fcntl.h>
+
+    static struct termios orig_term;
+    static bool term_raw = false;
+
+    static void restore_terminal(void) {
+        if (term_raw) {
+            tcsetattr(STDIN_FILENO, TCSANOW, &orig_term);
+            term_raw = false;
+        }
+        printf("\x1b[?25h\x1b[0m\n");
+        fflush(stdout);
+    }
+
+    static void enable_raw_mode(void) {
+        if (tcgetattr(STDIN_FILENO, &orig_term) == 0) {
+            struct termios raw = orig_term;
+            raw.c_lflag &= ~(ICANON | ECHO);
+            tcsetattr(STDIN_FILENO, TCSANOW, &raw);
+            term_raw = true;
+            atexit(restore_terminal);
+        }
+    }
+
+    static int kbhit_posix(void) {
+        struct termios oldt, newt;
+        int ch;
+        int oldf;
+
+        tcgetattr(STDIN_FILENO, &oldt);
+        newt = oldt;
+        newt.c_lflag &= ~(ICANON | ECHO);
+        tcsetattr(STDIN_FILENO, TCSANOW, &newt);
+        oldf = fcntl(STDIN_FILENO, F_GETFL, 0);
+        fcntl(STDIN_FILENO, F_SETFL, oldf | O_NONBLOCK);
+
+        ch = getchar();
+
+        tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
+        fcntl(STDIN_FILENO, F_SETFL, oldf);
+
+        if (ch != EOF) {
+            ungetc(ch, stdin);
+            return 1;
+        }
+        return 0;
+    }
+
+    static int getch_posix(void) {
+        return getchar();
+    }
+
+    static void sleep_ms(int ms) {
+        usleep((useconds_t)ms * 1000);
+    }
+#endif
+
+#define WIDTH 42
+#define HEIGHT 20
+#define BIRD_X 10
+#define NUM_PIPES 3
+#define PIPE_GAP 6
+#define PIPE_SPACING 18
 
 typedef struct {
     int x;
-    int gapY;
-    int scored;
+    int gap_y;
+    bool scored;
 } Pipe;
 
-static HANDLE console;
-static Pipe pipes[PIPE_COUNT];
-
-static void hideCursor(void) {
-    CONSOLE_CURSOR_INFO cursor;
-    cursor.dwSize = 1;
-    cursor.bVisible = FALSE;
-    SetConsoleCursorInfo(console, &cursor);
+static int rand_range(int min_val, int max_val) {
+    return min_val + rand() % (max_val - min_val + 1);
 }
 
-static void setCursor(int x, int y) {
-    COORD position = { (SHORT)x, (SHORT)y };
-    SetConsoleCursorPosition(console, position);
+static void reset_pipe(Pipe *p, int start_x) {
+    p->x = start_x;
+    p->gap_y = rand_range(3, HEIGHT - PIPE_GAP - 3);
+    p->scored = false;
 }
 
-static void clearScreen(void) {
-    setCursor(0, 0);
-    DWORD written;
-    FillConsoleOutputCharacterA(console, ' ', WIDTH * HEIGHT, (COORD){0, 0}, &written);
-    FillConsoleOutputAttribute(console, 7, WIDTH * HEIGHT, (COORD){0, 0}, &written);
-}
+static void init_game(float *bird_y, float *vy, int *score, bool *game_over, Pipe pipes[NUM_PIPES]) {
+    *bird_y = (float)(HEIGHT / 2);
+    *vy = 0.0f;
+    *score = 0;
+    *game_over = false;
 
-static int randomGap(void) {
-    return 4 + rand() % (HEIGHT - PIPE_GAP - 8);
-}
-
-static void resetGame(Pipe *pipeList) {
-    for (int i = 0; i < PIPE_COUNT; i++) {
-        pipeList[i].x = WIDTH + i * 27;
-        pipeList[i].gapY = randomGap();
-        pipeList[i].scored = 0;
+    for (int i = 0; i < NUM_PIPES; i++) {
+        reset_pipe(&pipes[i], WIDTH + i * PIPE_SPACING);
     }
 }
 
-static void drawPipe(const Pipe *pipe) {
-    for (int y = 1; y < HEIGHT - 1; y++) {
-        if (y >= pipe->gapY && y < pipe->gapY + PIPE_GAP) {
-            continue;
-        }
+static void render(float bird_y, int score, bool game_over, const Pipe pipes[NUM_PIPES]) {
+    int by = (int)(bird_y + 0.5f);
+    printf("\x1b[H"); // Move cursor to top-left to reduce flicker
 
-        for (int x = pipe->x; x < pipe->x + PIPE_WIDTH; x++) {
-            if (x >= 0 && x < WIDTH) {
-                setCursor(x, y);
-                putchar('#');
+    printf("\x1b[1;33mFLAPPY BIRD (C)\x1b[0m   Score: \x1b[1;32m%d\x1b[0m   [SPACE/W: Flap | R: Restart | Q: Quit]\n", score);
+
+    for (int y = 0; y < HEIGHT; y++) {
+        for (int x = 0; x < WIDTH; x++) {
+            if (y == 0 || y == HEIGHT - 1) {
+                putchar('=');
+                continue;
+            }
+
+            if (x == BIRD_X && y == by) {
+                printf("\x1b[1;36m@\x1b[0m");
+                continue;
+            }
+
+            bool printed_pipe = false;
+            for (int i = 0; i < NUM_PIPES; i++) {
+                if (x == pipes[i].x || x == pipes[i].x + 1) {
+                    if (y < pipes[i].gap_y || y >= pipes[i].gap_y + PIPE_GAP) {
+                        printf("\x1b[1;32m#\x1b[0m");
+                        printed_pipe = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!printed_pipe) {
+                putchar(' ');
             }
         }
-    }
-}
-
-static void draw(int birdY, int score) {
-    clearScreen();
-
-    setCursor(2, 0);
-    printf("FLAPPY BIRD   Score: %d", score);
-    setCursor(0, HEIGHT - 1);
-    printf("Press SPACE to flap, Q to quit");
-
-    for (int i = 0; i < PIPE_COUNT; i++) {
-        drawPipe(&pipes[i]);
+        putchar('\n');
     }
 
-    if (birdY >= 1 && birdY < HEIGHT - 1) {
-        setCursor(BIRD_X, birdY);
-        putchar('O');
-        setCursor(BIRD_X + 1, birdY);
-        putchar('>');
+    if (game_over) {
+        printf("\n\x1b[1;31mGAME OVER!\x1b[0m Final Score: \x1b[1;33m%d\x1b[0m — Press \x1b[1mR\x1b[0m to play again or \x1b[1mQ\x1b[0m to quit.\n", score);
+    } else {
+        printf("\n\x1b[90mFly through the gaps (#) without hitting pipes, ceiling, or floor.\x1b[0m\n");
     }
 
     fflush(stdout);
-}
-
-static int hasCollision(int birdY) {
-    if (birdY <= 0 || birdY >= HEIGHT - 1) {
-        return 1;
-    }
-
-    for (int i = 0; i < PIPE_COUNT; i++) {
-        if (BIRD_X + 1 >= pipes[i].x && BIRD_X <= pipes[i].x + PIPE_WIDTH - 1) {
-            if (birdY < pipes[i].gapY || birdY >= pipes[i].gapY + PIPE_GAP) {
-                return 1;
-            }
-        }
-    }
-
-    return 0;
-}
-
-static void gameOver(int score) {
-    setCursor(WIDTH / 2 - 7, HEIGHT / 2);
-    printf("GAME OVER!");
-    setCursor(WIDTH / 2 - 10, HEIGHT / 2 + 1);
-    printf("Final score: %d", score);
-    setCursor(WIDTH / 2 - 14, HEIGHT / 2 + 3);
-    printf("Press any key to exit...");
-    fflush(stdout);
-    _getch();
 }
 
 int main(void) {
     srand((unsigned int)time(NULL));
-    console = GetStdHandle(STD_OUTPUT_HANDLE);
-    hideCursor();
 
-    int birdY = HEIGHT / 2;
-    int velocity = 0;
+#ifndef _WIN32
+    enable_raw_mode();
+#endif
+
+    printf("\x1b[?25l\x1b[2J"); // Hide cursor and clear screen once
+    fflush(stdout);
+
+    float bird_y = 0.0f;
+    float vy = 0.0f;
     int score = 0;
-    resetGame(pipes);
+    bool game_over = false;
+    Pipe pipes[NUM_PIPES];
 
-    for (;;) {
-        if (_kbhit()) {
-            int key = _getch();
-            if (key == ' ' || key == 72) {
-                velocity = -3;
-            } else if (key == 'q' || key == 'Q') {
+    init_game(&bird_y, &vy, &score, &game_over, pipes);
+
+    const float gravity = 0.22f;
+    const float flap_velocity = -1.35f;
+    int tick = 0;
+
+    while (true) {
+        int has_key = 0;
+#ifdef _WIN32
+        has_key = _kbhit();
+#else
+        has_key = kbhit_posix();
+#endif
+
+        while (has_key) {
+#ifdef _WIN32
+            int ch = _getch();
+            has_key = _kbhit();
+#else
+            int ch = getch_posix();
+            has_key = kbhit_posix();
+#endif
+            if (ch == 'q' || ch == 'Q') {
+                printf("\x1b[?25h\x1b[0m\n");
                 return 0;
+            } else if ((ch == 'r' || ch == 'R') && game_over) {
+                init_game(&bird_y, &vy, &score, &game_over, pipes);
+                tick = 0;
+            } else if ((ch == ' ' || ch == 'w' || ch == 'W') && !game_over) {
+                vy = flap_velocity;
             }
         }
 
-        velocity++;
-        if (velocity > 4) {
-            velocity = 4;
-        }
-        birdY += velocity;
+        if (!game_over) {
+            vy += gravity;
+            bird_y += vy;
 
-        for (int i = 0; i < PIPE_COUNT; i++) {
-            pipes[i].x--;
+            if (bird_y < 1.0f) {
+                bird_y = 1.0f;
+                vy = 0.0f;
+            }
 
-            if (pipes[i].x + PIPE_WIDTH < 0) {
-                int farthest = 0;
-                for (int j = 0; j < PIPE_COUNT; j++) {
-                    if (pipes[j].x > farthest) {
-                        farthest = pipes[j].x;
+            if (bird_y >= (float)(HEIGHT - 1)) {
+                bird_y = (float)(HEIGHT - 1);
+                game_over = true;
+            }
+
+            // Move pipes every 2 ticks for balanced speed
+            if (tick % 2 == 0) {
+                for (int i = 0; i < NUM_PIPES; i++) {
+                    pipes[i].x -= 1;
+
+                    if (!pipes[i].scored && pipes[i].x + 1 < BIRD_X) {
+                        pipes[i].scored = true;
+                        score++;
+                    }
+
+                    if (pipes[i].x < -1) {
+                        int max_x = pipes[0].x;
+                        for (int j = 1; j < NUM_PIPES; j++) {
+                            if (pipes[j].x > max_x) {
+                                max_x = pipes[j].x;
+                            }
+                        }
+                        int next_x = (max_x < WIDTH) ? WIDTH + PIPE_SPACING : max_x + PIPE_SPACING;
+                        reset_pipe(&pipes[i], next_x);
                     }
                 }
-                pipes[i].x = farthest + 27;
-                pipes[i].gapY = randomGap();
-                pipes[i].scored = 0;
             }
 
-            if (!pipes[i].scored && pipes[i].x + PIPE_WIDTH < BIRD_X) {
-                pipes[i].scored = 1;
-                score++;
+            // Collision check with pipes
+            int by = (int)(bird_y + 0.5f);
+            for (int i = 0; i < NUM_PIPES; i++) {
+                if (BIRD_X == pipes[i].x || BIRD_X == pipes[i].x + 1) {
+                    if (by < pipes[i].gap_y || by >= pipes[i].gap_y + PIPE_GAP) {
+                        game_over = true;
+                        break;
+                    }
+                }
             }
+
+            tick++;
         }
 
-        draw(birdY, score);
-
-        if (hasCollision(birdY)) {
-            gameOver(score);
-            break;
-        }
-
-        Sleep(70);
+        render(bird_y, score, game_over, pipes);
+        sleep_ms(65);
     }
-
-    setCursor(0, HEIGHT);
-    return 0;
 }
